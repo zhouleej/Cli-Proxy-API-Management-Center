@@ -4,6 +4,7 @@
 
 import { apiClient } from './client';
 import { computeKeyStats, KeyStats } from '@/utils/usage';
+import type { ModelPrice } from '@/utils/usage';
 
 const USAGE_TIMEOUT_MS = 60 * 1000;
 
@@ -19,6 +20,12 @@ export interface UsageImportResponse {
   skipped?: number;
   total_requests?: number;
   failed_requests?: number;
+  [key: string]: unknown;
+}
+
+export interface ModelPricesResponse {
+  'model-prices'?: Record<string, ModelPrice>;
+  modelPrices?: Record<string, ModelPrice>;
   [key: string]: unknown;
 }
 
@@ -38,6 +45,12 @@ export const usageApi = {
    */
   importUsage: (payload: unknown) =>
     apiClient.post<UsageImportResponse>('/usage/import', payload, { timeout: USAGE_TIMEOUT_MS }),
+
+  getModelPrices: () =>
+    apiClient.get<ModelPricesResponse>('/model-prices', { timeout: USAGE_TIMEOUT_MS }),
+
+  setModelPrices: (prices: Record<string, ModelPrice>) =>
+    apiClient.put<{ status?: string }>('/model-prices', { 'model-prices': prices }, { timeout: USAGE_TIMEOUT_MS }),
 
   /**
    * 计算密钥成功/失败统计，必要时会先获取 usage 数据

@@ -1,4 +1,4 @@
-import { useState, useMemo, useCallback, useEffect } from 'react';
+import { useState, useMemo, useCallback, useEffect, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   Chart as ChartJS,
@@ -16,7 +16,7 @@ import { LoadingSpinner } from '@/components/ui/LoadingSpinner';
 import { Select } from '@/components/ui/Select';
 import { useMediaQuery } from '@/hooks/useMediaQuery';
 import { useHeaderRefresh } from '@/hooks/useHeaderRefresh';
-import { useThemeStore, useConfigStore } from '@/stores';
+import { useThemeStore, useConfigStore, useAuthStore, useModelsStore } from '@/stores';
 import {
   StatCards,
   UsageChart,
@@ -115,12 +115,78 @@ const loadTimeRange = (): UsageTimeRange => {
   }
 };
 
+const normalizeApiKeyList = (input: unknown): string[] => {
+  if (!Array.isArray(input)) return [];
+  const seen = new Set<string>();
+  const keys: string[] = [];
+
+  input.forEach((item) => {
+    const record =
+      item !== null && typeof item === 'object' && !Array.isArray(item)
+        ? (item as Record<string, unknown>)
+        : null;
+    const value =
+      typeof item === 'string'
+        ? item
+        : record
+          ? (record['api-key'] ?? record['apiKey'] ?? record.key ?? record.Key)
+          : '';
+    const trimmed = String(value ?? '').trim();
+    if (!trimmed || seen.has(trimmed)) return;
+    seen.add(trimmed);
+    keys.push(trimmed);
+  });
+
+  return keys;
+};
+
+const collectModelNamesFromConfig = (input: unknown): string[] => {
+  const names = new Set<string>();
+  const add = (value: unknown) => {
+    const text = String(value ?? '').trim();
+    if (text) names.add(text);
+  };
+
+  const collectFromEntries = (entries: unknown) => {
+    if (!Array.isArray(entries)) return;
+    entries.forEach((entry) => {
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return;
+      const record = entry as Record<string, unknown>;
+      const models = record.models;
+      if (!Array.isArray(models)) return;
+      models.forEach((model) => {
+        if (!model || typeof model !== 'object' || Array.isArray(model)) return;
+        const modelRecord = model as Record<string, unknown>;
+        add(modelRecord.name);
+        add(modelRecord.alias);
+      });
+    });
+  };
+
+  if (!input || typeof input !== 'object' || Array.isArray(input)) {
+    return [];
+  }
+
+  const configRecord = input as Record<string, unknown>;
+  collectFromEntries(configRecord.geminiApiKeys);
+  collectFromEntries(configRecord.codexApiKeys);
+  collectFromEntries(configRecord.claudeApiKeys);
+  collectFromEntries(configRecord.vertexApiKeys);
+  collectFromEntries(configRecord.openaiCompatibility);
+
+  return Array.from(names).sort((a, b) => a.localeCompare(b));
+};
+
 export function UsagePage() {
   const { t } = useTranslation();
   const isMobile = useMediaQuery('(max-width: 768px)');
   const resolvedTheme = useThemeStore((state) => state.resolvedTheme);
   const isDark = resolvedTheme === 'dark';
   const config = useConfigStore((state) => state.config);
+  const authConnectionStatus = useAuthStore((state) => state.connectionStatus);
+  const authApiBase = useAuthStore((state) => state.apiBase);
+  const fetchedModels = useModelsStore((state) => state.models);
+  const fetchModelsFromStore = useModelsStore((state) => state.fetchModels);
 
   // Data hook
   const {
@@ -211,7 +277,50 @@ export function UsagePage() {
   } = useChartData({ usage: filteredUsage, chartLines, isDark, isMobile, hourWindowHours });
 
   // Derived data
-  const modelNames = useMemo(() => getModelNamesFromUsage(usage), [usage]);
+  const usageModelNames = useMemo(() => getModelNamesFromUsage(usage), [usage]);
+  const configModelNames = useMemo(() => collectModelNamesFromConfig(config), [config]);
+  const primaryApiKey = useMemo(() => {
+    const keys = normalizeApiKeyList(config?.apiKeys);
+    return keys[0] ?? '';
+  }, [config?.apiKeys]);
+  const remoteModelNames = useMemo(
+    () =>
+      fetchedModels
+        .flatMap((item) => [item?.name, item?.alias])
+        .map((value) => String(value ?? '').trim())
+        .filter(Boolean),
+    [fetchedModels]
+  );
+
+  const selectableModelNames = useMemo(() => {
+    const merged = new Set<string>();
+    usageModelNames.forEach((name) => merged.add(name));
+    remoteModelNames.forEach((name) => merged.add(name));
+    configModelNames.forEach((name) => merged.add(name));
+    return Array.from(merged).sort((a, b) => a.localeCompare(b));
+  }, [usageModelNames, remoteModelNames, configModelNames]);
+
+  const modelsFetchScopeRef = useRef('');
+
+  useEffect(() => {
+    if (usageModelNames.length > 0) return;
+    if (remoteModelNames.length > 0) return;
+    if (authConnectionStatus !== 'connected' || !authApiBase) return;
+
+    const scope = `${authApiBase}::${primaryApiKey}`;
+    if (modelsFetchScopeRef.current === scope) return;
+    modelsFetchScopeRef.current = scope;
+
+    void fetchModelsFromStore(authApiBase, primaryApiKey || undefined).catch(() => {});
+  }, [
+    usageModelNames.length,
+    remoteModelNames.length,
+    authConnectionStatus,
+    authApiBase,
+    primaryApiKey,
+    fetchModelsFromStore
+  ]);
+
   const apiStats = useMemo(
     () => getApiStats(filteredUsage, modelPrices),
     [filteredUsage, modelPrices]
@@ -308,7 +417,7 @@ export function UsagePage() {
       {/* Chart Line Selection */}
       <ChartLineSelector
         chartLines={chartLines}
-        modelNames={modelNames}
+        modelNames={usageModelNames}
         maxLines={MAX_CHART_LINES}
         onChange={handleChartLinesChange}
       />
@@ -388,7 +497,7 @@ export function UsagePage() {
 
       {/* Price Settings */}
       <PriceSettingsCard
-        modelNames={modelNames}
+        modelNames={selectableModelNames}
         modelPrices={modelPrices}
         onPricesChange={setModelPrices}
       />

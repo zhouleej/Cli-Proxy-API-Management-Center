@@ -44,14 +44,72 @@ export function useUsageData(): UseUsageDataReturn {
   const [importing, setImporting] = useState(false);
   const importInputRef = useRef<HTMLInputElement | null>(null);
 
+  const normalizeRemotePrices = useCallback((payload: unknown): Record<string, ModelPrice> => {
+    if (!payload || typeof payload !== 'object') {
+      return {};
+    }
+    const record = payload as Record<string, unknown>;
+    const direct = record['model-prices'];
+    const camel = record.modelPrices;
+    const candidate = (direct ?? camel) as unknown;
+    if (!candidate || typeof candidate !== 'object' || Array.isArray(candidate)) {
+      return {};
+    }
+
+    const prices: Record<string, ModelPrice> = {};
+    Object.entries(candidate as Record<string, unknown>).forEach(([model, value]) => {
+      if (!model || !value || typeof value !== 'object' || Array.isArray(value)) {
+        return;
+      }
+      const price = value as Record<string, unknown>;
+      const prompt = Number(price.prompt);
+      const completion = Number(price.completion);
+      const cache = Number(price.cache);
+      if (!Number.isFinite(prompt) || !Number.isFinite(completion) || !Number.isFinite(cache)) {
+        return;
+      }
+      if (prompt < 0 || completion < 0 || cache < 0) {
+        return;
+      }
+      prices[model] = { prompt, completion, cache };
+    });
+
+    return prices;
+  }, []);
+
   const loadUsage = useCallback(async () => {
     await loadUsageStats({ force: true, staleTimeMs: USAGE_STATS_STALE_TIME_MS });
   }, [loadUsageStats]);
 
   useEffect(() => {
-    void loadUsageStats({ staleTimeMs: USAGE_STATS_STALE_TIME_MS }).catch(() => {});
-    setModelPrices(loadModelPrices());
-  }, [loadUsageStats]);
+    const bootstrap = async () => {
+      void loadUsageStats({ staleTimeMs: USAGE_STATS_STALE_TIME_MS }).catch(() => {});
+
+      const localPrices = loadModelPrices();
+      try {
+        const remotePayload = await usageApi.getModelPrices();
+        const remotePrices = normalizeRemotePrices(remotePayload);
+        if (Object.keys(remotePrices).length > 0) {
+          setModelPrices(remotePrices);
+          saveModelPrices(remotePrices);
+          return;
+        }
+
+        if (Object.keys(localPrices).length > 0) {
+          await usageApi.setModelPrices(localPrices);
+          setModelPrices(localPrices);
+          saveModelPrices(localPrices);
+          return;
+        }
+
+        setModelPrices({});
+      } catch {
+        setModelPrices(localPrices);
+      }
+    };
+
+    void bootstrap();
+  }, [loadUsageStats, normalizeRemotePrices]);
 
   const handleExport = async () => {
     setExporting(true);
@@ -132,7 +190,14 @@ export function useUsageData(): UseUsageDataReturn {
   const handleSetModelPrices = useCallback((prices: Record<string, ModelPrice>) => {
     setModelPrices(prices);
     saveModelPrices(prices);
-  }, []);
+    void usageApi.setModelPrices(prices).catch((err: unknown) => {
+      const message = err instanceof Error ? err.message : '';
+      showNotification(
+        `${t('notification.refresh_failed')}${message ? `: ${message}` : ''}`,
+        'error'
+      );
+    });
+  }, [showNotification, t]);
 
   const usage = usageSnapshot as UsagePayload | null;
   const error = storeError || '';
